@@ -1,0 +1,1417 @@
+---
+title: "Joint Paper 2 Analyses"
+author: "Ivan Savin & Zan Mlakar"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    fig_caption: true
+  word_document:
+    fig_caption: true
+    toc: true
+params:
+  data_dir: "D:/Projects/3_CurrentProjects/CAPABLE/wp2/Core Module Round 1 Data"
+  data_file: "Capable Core Survey Round 1 (version 2.0).sav"
+  out_dir: "outputs"
+  verify_shapley: FALSE
+---
+
+<!--
+==============================================================================
+ v8 - what changed relative to v7 (all earlier results are unchanged)
+------------------------------------------------------------------------------
+ * new final section 'Manuscript display items and numbers (v8)' reproduces
+   every table, figure and number of the manuscript draft:
+     main text  Table 2 (Shapley, general support by country), Table 3
+                (Shapley, 15 specific policies by cluster), Figure 1 (support
+                across policies), Figure 2 (own vs perceived views by country),
+                Figure 3 (country clusters)
+     SI         Tables A1-A5, Figure A1 (policy dendrogram) with robustness
+                checks for both clusterings (complete and average linkage)
+ * tables are shown in the document and saved to outputs/tables/ (.xlsx)
+ * the section ends with a list of every number quoted in the manuscript text
+==============================================================================
+
+==============================================================================
+ v7 - what changed relative to v6
+------------------------------------------------------------------------------
+ * the two policy items missing from v6 are added, so all 15 policies of the
+   CAPABLE core survey are analysed (as in Smith et al. 2026, NCC):
+       car_phase_exc - EU ban on new petrol/diesel car sales after 2035 WITH an
+                       exception for cars running on carbon-neutral synthetic fuels
+       EU_pol_beef   - EU-wide ban on intensive cattle (beef) farming by 2035
+ * car_phase_all is Proposal 1 (the same ban WITHOUT exemptions); it is not a
+   pooled item, so its label is clarified.
+ * captions and text referring to 13 specific policies (14 items incl. general
+   support) now refer to 15 (16). Results for the original 13 are unchanged.
+==============================================================================
+
+==============================================================================
+ v6 - what changed relative to v5 (results are unchanged; see README)
+------------------------------------------------------------------------------
+ 1. OUTPUTS
+    * every figure and table is numbered automatically (Figure 1..n, Table 1..n)
+    * the document knits to BOTH html and Word:
+          rmarkdown::render("analysis_jointpaper2_v8.Rmd", output_format = "all")
+    * every table is additionally written to its own .xlsx file in
+      outputs/tables/, plus one combined workbook (All_tables.xlsx)
+    * every figure is additionally written to outputs/figures/ as .png (300 dpi)
+      and as .pdf (vector, best for journal submission)
+ 2. SPEED  (numerical results are identical - see the verification section)
+    * the exhaustive Shapley decompositions no longer refit lm() for every one
+      of the 2^p subsets.  R-squared for every subset is obtained from cached
+      cross-product (Gram) matrices, which is algebraically the same quantity
+      lm() returns, including the same listwise deletion of missing values.
+      This is the single biggest saving (hours -> a couple of minutes).
+    * the 14x16 Spearman correlations are computed in one matrix call instead
+      of a rowwise() loop (cor(..., use = "pairwise.complete.obs") returns
+      exactly the same numbers as the pairwise use = "complete.obs" calls).
+    * the country-standardised data set is built once and reused.
+    * knitr caching is switched on for the expensive computation chunks, so a
+      re-knit after cosmetic edits is nearly instantaneous.  Delete the folder
+      analysis_jointpaper2_v8_cache/ to force a full recomputation.
+    * screenshot.force (which sent every HTML table through PhantomJS) and the
+      500-dpi in-document figures were dropped; high-resolution copies of the
+      figures are written to disk instead.
+==============================================================================
+-->
+
+```{r setup, include=FALSE}
+## ---- figure size / resolution knobs ---------------------------------------
+FIG_W     <- 16    # inches, as in v5
+FIG_H     <- 12    # inches, as in v5
+DOC_DPI   <- 150   # resolution of the figures embedded in the html/Word file
+FILE_DPI  <- 300   # resolution of the stand-alone .png copies (300 dpi = print)
+
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+knitr::opts_chunk$set(fig.width = FIG_W, fig.height = FIG_H, dpi = DOC_DPI,
+                      fig.retina = 1)   # html_document otherwise doubles the dpi
+knitr::opts_chunk$set(cache.lazy = FALSE)
+## one cache and one figure folder shared by the html and the Word pass, so
+## that rendering both formats does not recompute anything twice
+knitr::opts_chunk$set(cache.path = "analysis_jointpaper2_v8_cache/",
+                      fig.path   = "analysis_jointpaper2_v8_figs/")
+
+### Loading packages ---------------------------------------------------------
+required_pkgs <- c("dplyr", "tidyr", "purrr", "tibble", "stringr", "forcats",
+                   "ggplot2", "haven", "flextable", "officer", "openxlsx",
+                   "dendextend", "car")
+if (requireNamespace("pacman", quietly = TRUE)) {
+  pacman::p_load(char = required_pkgs)
+} else {
+  invisible(lapply(required_pkgs, library, character.only = TRUE))
+}
+
+### Output folders -----------------------------------------------------------
+out_dir <- params$out_dir
+fig_dir <- file.path(out_dir, "figures")
+tab_dir <- file.path(out_dir, "tables")
+for (d in c(out_dir, fig_dir, tab_dir)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+### ---------------------------------------------------------------------------
+### Numbering / export helpers
+### ---------------------------------------------------------------------------
+fig_n <- 0L; tab_n <- 0L
+fig_index <- list(); tab_index <- list()
+stored_tables <- list()
+
+## white -> steelblue gradient, identical to formattable::gradient()/color_tile()
+shade_colours <- function(x, low = "#FFFFFF", high = "#4682B4") {
+  x   <- as.numeric(x)
+  rng <- range(x, na.rm = TRUE)
+  t   <- if (!is.finite(diff(rng)) || diff(rng) == 0) rep(0.5, length(x)) else (x - rng[1]) / diff(rng)
+  t[!is.finite(t)] <- 0
+  grDevices::rgb(grDevices::colorRamp(c(low, high))(t), maxColorValue = 255)
+}
+
+write_table_xlsx <- function(x, file, sheet, caption = NULL, shade = NULL) {
+  x  <- as.data.frame(x, check.names = FALSE)
+  wb <- openxlsx::createWorkbook()
+  openxlsx::addWorksheet(wb, sheet)
+  start_row <- 1L
+  if (!is.null(caption)) {
+    openxlsx::writeData(wb, sheet, caption, startRow = 1, startCol = 1)
+    openxlsx::addStyle(wb, sheet, openxlsx::createStyle(textDecoration = "bold"), rows = 1, cols = 1)
+    start_row <- 3L
+  }
+  openxlsx::writeData(wb, sheet, x, startRow = start_row,
+                      headerStyle = openxlsx::createStyle(textDecoration = "bold",
+                                                          border = "bottom", wrapText = TRUE))
+  if (!is.null(shade) && nrow(x) > 0) {
+    for (cn in intersect(shade, names(x))) {
+      j <- match(cn, names(x))
+      try(openxlsx::conditionalFormatting(
+        wb, sheet, cols = j, rows = (start_row + 1L):(start_row + nrow(x)),
+        type = "colourScale", style = c("#FFFFFF", "#4682B4")), silent = TRUE)
+    }
+  }
+  openxlsx::setColWidths(wb, sheet, cols = seq_len(ncol(x)), widths = "auto")
+  openxlsx::freezePane(wb, sheet, firstActiveRow = start_row + 1L, firstActiveCol = 2)
+  openxlsx::saveWorkbook(wb, file, overwrite = TRUE)
+  invisible(file)
+}
+
+## Renders a numbered table in the document AND saves it as its own .xlsx file.
+publish_table <- function(x, caption, slug, shade = NULL, bold = NULL,
+                          note = NULL, font_size = 9, width_in = NULL) {
+  tab_n <<- tab_n + 1L
+  num  <- tab_n
+  cap  <- sprintf("Table %d. %s", num, caption)
+  x    <- as.data.frame(x, check.names = FALSE)
+  file <- file.path(tab_dir, sprintf("Table_%02d_%s.xlsx", num, slug))
+  write_table_xlsx(x, file, sheet = sprintf("Table %d", num), caption = cap, shade = shade)
+
+  stored_tables[[sprintf("Table %d", num)]] <<- x
+  tab_index[[length(tab_index) + 1L]] <<-
+    data.frame(Number = num, Title = caption, File = file, stringsAsFactors = FALSE)
+
+  ft <- flextable::flextable(x)
+  ft <- flextable::set_caption(ft, cap)
+  ft <- flextable::fontsize(ft, size = font_size, part = "all")
+  ft <- flextable::padding(ft, padding = 2, part = "all")
+  ft <- flextable::bold(ft, part = "header")
+  num_j <- which(vapply(x, is.numeric, logical(1)))
+  if (length(num_j)) ft <- flextable::align(ft, j = num_j, align = "center", part = "all")
+  if (!is.null(bold)) for (cn in intersect(bold, names(x)))
+    ft <- flextable::bold(ft, j = cn, part = "body")
+  if (!is.null(shade)) for (cn in intersect(shade, names(x)))
+    ft <- flextable::bg(ft, j = cn, bg = shade_colours(x[[cn]]), part = "body")
+  if (!is.null(note)) ft <- flextable::add_footer_lines(ft, note)
+  ft <- flextable::set_table_properties(ft, layout = "autofit",
+                                        width = if (is.null(width_in)) 1 else width_in)
+  flextable::flextable_to_rmd(ft)
+  cat("\n\n")
+  invisible(num)
+}
+
+## Renders a numbered ggplot AND saves .png + .pdf copies.
+publish_ggplot <- function(p, caption, slug, width = FIG_W, height = FIG_H) {
+  fig_n <<- fig_n + 1L
+  num  <- fig_n
+  base <- file.path(fig_dir, sprintf("Figure_%02d_%s", num, slug))
+  ggplot2::ggsave(paste0(base, ".png"), p, width = width, height = height,
+                  dpi = FILE_DPI, limitsize = FALSE)
+  ggplot2::ggsave(paste0(base, ".pdf"), p, width = width, height = height, limitsize = FALSE)
+  fig_index[[length(fig_index) + 1L]] <<-
+    data.frame(Number = num, Title = caption, File = paste0(base, ".png/.pdf"),
+               stringsAsFactors = FALSE)
+  print(p)
+  cat("\n\n", sprintf("*Figure %d. %s*", num, caption), "\n\n", sep = "")
+  invisible(num)
+}
+
+## Same, for base-graphics figures (the dendrograms). `draw` is a function().
+publish_baseplot <- function(draw, caption, slug, width = FIG_W, height = FIG_H) {
+  fig_n <<- fig_n + 1L
+  num  <- fig_n
+  base <- file.path(fig_dir, sprintf("Figure_%02d_%s", num, slug))
+  grDevices::png(paste0(base, ".png"), width = width, height = height,
+                 units = "in", res = FILE_DPI); draw(); grDevices::dev.off()
+  grDevices::pdf(paste0(base, ".pdf"), width = width, height = height); draw(); grDevices::dev.off()
+  fig_index[[length(fig_index) + 1L]] <<-
+    data.frame(Number = num, Title = caption, File = paste0(base, ".png/.pdf"),
+               stringsAsFactors = FALSE)
+  draw()
+  cat("\n\n", sprintf("*Figure %d. %s*", num, caption), "\n\n", sep = "")
+  invisible(num)
+}
+
+### ---------------------------------------------------------------------------
+### Fast exact Shapley decomposition of the OLS R-squared
+###
+### f(S) = summary(lm(y ~ S, data))$r.squared, with the same listwise deletion
+### of missing values that lm() performs.  Instead of refitting lm() for each of
+### the 2^p subsets, the cross-product matrix of [1, X, y] is formed once per
+### distinct missing-data pattern and every subset R-squared is read off it:
+###     RSS = y'y - b'A^(-1)b ,  TSS = y'y - (sum y)^2 / n ,  R2 = 1 - RSS/TSS.
+### Shapley values then use the standard weights s!(p-s-1)!/p!, so they are the
+### same numbers the shapley() package returns (agreement to ~1e-15, see the
+### verification section at the end of the document).
+### ---------------------------------------------------------------------------
+r2_all_subsets <- function(y_var, x_vars, data) {
+  p    <- length(x_vars)
+  Y    <- as.numeric(data[[y_var]])
+  X    <- vapply(x_vars, function(v) as.numeric(data[[v]]), numeric(length(Y)))
+  ok_y <- !is.na(Y)
+  na_x <- is.na(X)
+  na_cols <- which(colSums(na_x) > 0L)     # only these columns can delete rows
+  k    <- length(na_cols)
+  Z    <- cbind(`(Intercept)` = 1, X, .y = Y)
+  ycol <- p + 2L
+  pat_cache <- new.env(parent = emptyenv())
+  get_pat <- function(key) {
+    nm <- paste0("k", key)
+    if (!is.null(pat_cache[[nm]])) return(pat_cache[[nm]])
+    rows <- ok_y
+    if (k > 0L && key > 0L) for (j in seq_len(k))
+      if (bitwAnd(key, bitwShiftL(1L, j - 1L)) != 0L) rows <- rows & !na_x[, na_cols[j]]
+    out <- list(M = crossprod(Z[rows, , drop = FALSE]), rows = rows)
+    pat_cache[[nm]] <- out
+    out
+  }
+  bits  <- bitwShiftL(1L, seq_len(p) - 1L)
+  n_sub <- bitwShiftL(1L, p)
+  r2    <- numeric(n_sub)                  # r2[1] = empty model = 0
+  for (m in seq_len(n_sub - 1L)) {
+    sel <- which(bitwAnd(m, bits) != 0L)
+    key <- 0L
+    if (k > 0L) for (j in seq_len(k))
+      if (any(sel == na_cols[j])) key <- bitwOr(key, bitwShiftL(1L, j - 1L))
+    pat <- get_pat(key)
+    M   <- pat$M
+    idx <- c(1L, sel + 1L)
+    A   <- M[idx, idx, drop = FALSE]
+    b   <- M[idx, ycol]
+    n   <- M[1L, 1L]
+    yty <- M[ycol, ycol]
+    tss <- yty - M[1L, ycol]^2 / n
+    rss <- tryCatch(yty - sum(backsolve(chol(A), b, transpose = TRUE)^2),
+                    error = function(e) {   # rank-deficient: pivoted QR, as lm() does
+                      sum(.lm.fit(cbind(1, X[pat$rows, sel, drop = FALSE]),
+                                  Y[pat$rows])$residuals^2)
+                    })
+    r2[m + 1L] <- 1 - rss / tss
+  }
+  r2
+}
+
+shapley_r2 <- function(y_var, x_vars, data) {
+  p   <- length(x_vars)
+  f   <- r2_all_subsets(y_var, x_vars, data)
+  idx <- 0:(bitwShiftL(1L, p) - 1L)
+  pc  <- integer(length(idx))
+  for (b in seq_len(p) - 1L) pc <- pc + bitwAnd(bitwShiftR(idx, b), 1L)
+  w   <- exp(lgamma((0:(p - 1)) + 1) + lgamma(p - (0:(p - 1))) - lgamma(p + 1))
+  phi <- numeric(p)
+  for (i in seq_len(p)) {
+    bit  <- bitwShiftL(1L, i - 1L)
+    keep <- bitwAnd(idx, bit) == 0L
+    S    <- idx[keep]
+    phi[i] <- sum(w[pc[keep] + 1L] * (f[S + bit + 1L] - f[S + 1L]))
+  }
+  stats::setNames(phi, x_vars)
+}
+
+r2_full <- function(y_var, x_vars, data) {
+  f <- r2_all_subsets(y_var, x_vars, data)
+  f[length(f)]
+}
+
+### ---------------------------------------------------------------------------
+### Variable labels (unchanged from v5)
+### ---------------------------------------------------------------------------
+specific_policy_labels <- c(
+  "CNTY_pol_beef"   = "Country Beef Tax",
+  "CNTY_pol_insu"   = "Country Mandatory Insulation",
+  "CNTY_pol_taxff"  = "Country Fossil Fuel Profits Tax",
+  "CNTY_pol_taxfly" = "Country Flight Tickets Tax",
+  "car_phase_all"   = "Car Phase-out (No Exemptions)",
+  "car_phase_exc"   = "Car Phase-out (With Exemptions)",
+  "ETS_gen_support" = "ETS General Support",
+  "ETS_II_transp"   = "ETS Transport",
+  "ETS_II_heat"     = "ETS Heating",
+  "ETS_II_ag"       = "ETS Agriculture",
+  "CBAM"            = "Carbon Border Adjustment Mechanism",
+  "EU_pol_beef"     = "EU Intensive Beef Farming Ban",
+  "EU_pol_rail"     = "EU Railway Fund",
+  "EU_pol_pfli"     = "EU Private Flights Ban",
+  "EU_pol_adban"    = "EU Fossil Fuel Ads Ban"
+)
+
+general_policy_label <- c("sec_order_me" = "General Climate Policy Support")
+
+predictor_labels <- c(
+  "val_bio"            = "Values: Biospheric",
+  "val_alt"            = "Values: Altruistic",
+  "val_sen"            = "Values: Self-Enhancement",
+  "poli_ori"           = "Political Orientation",
+  "gen_trust_EU"       = "General Trust in EU institutions",
+  "gen_trust_cnty"     = "General Trust in National institutions",
+  "clim_worry"         = "Climate Worry",
+  "sec_order_ppl"      = "Perceived Climate Policy Support of Other Citizens",
+  "sec_ord_clim_worry" = "Perceived Climate Worry of Other Citizens",
+  "quota_age"          = "Age",
+  "quota_group_educ"   = "Education Level",
+  "quota_gndr"         = "Gender",
+  "hh_inc_wth"         = "Demographic: Household Income",
+  "car_use"            = "Behaviour: Frequency of Car Use",
+  "food_consum"        = "Behaviour: Frequency of Meat Consumption",
+  "flight_freq"        = "Behaviour: Frequency of Flying"
+)
+
+## the shorter label set v5 defined inside the very last chunk (kept separate so
+## that it cannot overwrite the labels used by the earlier tables)
+predictor_labels_short <- c(
+  "sec_order_me"       = "General Policy Support",
+  "val_bio"            = "Values: Biospheric",
+  "val_alt"            = "Values: Altruistic",
+  "val_sen"            = "Values: Self-Enhancement",
+  "poli_ori"           = "Political Orientation",
+  "gen_trust_EU"       = "General Trust in EU institutions",
+  "gen_trust_cnty"     = "General Trust in National institutions",
+  "clim_worry"         = "Climate Worry",
+  "sec_order_ppl"      = "Perceived Support by Others",
+  "sec_ord_clim_worry" = "Perceived Climate Worry by Others",
+  "quota_age"          = "Age",
+  "quota_group_educ"   = "Education Level",
+  "quota_gndr"         = "Gender",
+  "hh_inc_wth"         = "Household Income",
+  "car_use"            = "Car Use Frequency",
+  "food_consum"        = "Meat Consumption",
+  "flight_freq"        = "Flight Frequency"
+)
+
+policy_labels_short <- c(
+  "CNTY_pol_beef"   = "Country Beef Tax",
+  "CNTY_pol_insu"   = "Mandatory Home Insulation",
+  "CNTY_pol_taxff"  = "Fossil Fuel Profits Tax",
+  "CNTY_pol_taxfly" = "Flight Ticket Tax",
+  "car_phase_all"   = "Car Phase-Out (No Exemptions)",
+  "car_phase_exc"   = "Car Phase-Out (With Exemptions)",
+  "ETS_gen_support" = "ETS General Support",
+  "ETS_II_transp"   = "ETS Transport",
+  "ETS_II_heat"     = "ETS Heating",
+  "ETS_II_ag"       = "ETS Agriculture",
+  "CBAM"            = "Carbon Border Tax (CBAM)",
+  "EU_pol_beef"     = "Ban on Intensive Beef Farming",
+  "EU_pol_rail"     = "EU Rail Fund",
+  "EU_pol_pfli"     = "Ban on Private Flights",
+  "EU_pol_adban"    = "Ban on Fossil Fuel Ads"
+)
+
+### Column sets (v5 redefined these inside several chunks; they are named
+### explicitly here so that each table keeps exactly the set it used before)
+policy_cols_all <- c("sec_order_me", "CNTY_pol_beef", "CNTY_pol_insu", "CNTY_pol_taxff",
+                     "CNTY_pol_taxfly", "car_phase_all", "car_phase_exc", "ETS_gen_support",
+                     "ETS_II_transp", "ETS_II_heat", "ETS_II_ag", "CBAM", "EU_pol_beef",
+                     "EU_pol_rail", "EU_pol_pfli", "EU_pol_adban")
+policy_cols     <- setdiff(policy_cols_all, "sec_order_me")          # the 15 specific policies
+predictor_cols  <- names(predictor_labels)                           # the 16 predictors
+predictor_cols_plus <- c("sec_order_me", predictor_cols)             # + general support
+policy_labels   <- c(general_policy_label, specific_policy_labels)
+specific_policy_labels_full <- c(specific_policy_labels,
+                                 sec_order_me = "General Policy Support")
+```
+
+```{r data-load, cache=TRUE, cache.extra=list(params$data_dir, params$data_file)}
+### Loading the data ---------------------------------------------------------
+data_path <- file.path(params$data_dir, params$data_file)
+if (!file.exists(data_path)) stop("Data file not found: ", data_path)
+data <- switch(tolower(tools::file_ext(data_path)),
+               "sav" = haven::read_sav(data_path),
+               "csv" = utils::read.csv(data_path, stringsAsFactors = FALSE),
+               stop("Unsupported data file type: ", data_path))
+```
+
+```{r data-prep, cache=TRUE, dependson="data-load"}
+### Computing the needed variables (identical to v5) --------------------------
+data <- data %>%
+  mutate(
+    val_alt    = (val_uni1 + val_bene1) / 2,
+    val_sen    = (val_pow1 + val_ach1 + val_hed1) / 3,
+    val_bio    = (val_bio1 + val_bio2) / 2,
+    hh_inc_wth = case_when(hh_inc < 0 ~ NA, hh_inc > 0 ~ hh_inc)
+  )
+
+data <- data %>%
+  mutate(
+    quota_group_educ = case_when(
+
+      # Prefer not to answer to NA
+      quota_educ < 0 ~ NA,
+
+      # System 1
+      (cntry == "AT" | cntry == "DK" | cntry == "GR" | cntry == "HU" | cntry == "IT" | cntry == "PL" | cntry == "SI") &
+        quota_educ == 1 ~ 1,
+
+      (cntry == "AT" | cntry == "DK" | cntry == "GR" | cntry == "HU" | cntry == "IT" | cntry == "PL" | cntry == "SI") &
+        quota_educ == 2 ~ 2,
+
+      (cntry == "AT" | cntry == "DK" | cntry == "GR" | cntry == "HU" | cntry == "IT" | cntry == "PL" | cntry == "SI") &
+        quota_educ == 3 ~ 2,
+
+      (cntry == "AT" | cntry == "DK" | cntry == "GR" | cntry == "HU" | cntry == "IT" | cntry == "PL" | cntry == "SI") &
+        quota_educ > 3 ~ 3,
+
+      # System 2
+      (cntry == "NL" | cntry == "FR") & quota_educ > 0 & quota_educ < 4 ~ 1,
+      (cntry == "NL" | cntry == "FR") & quota_educ > 3 & quota_educ < 6 ~ 2,
+      (cntry == "NL" | cntry == "FR") & quota_educ > 5 ~ 3,
+
+      # System 3
+      cntry == "DE" & quota_educ > 0 & quota_educ < 3 ~ 1,
+      cntry == "DE" & quota_educ > 2 & quota_educ < 7 ~ 2,
+      cntry == "DE" & quota_educ > 6 ~ 3,
+
+      # CUNI
+      cntry == "CZ" & quota_educ > 0 & quota_educ < 5 ~ 1,
+      cntry == "CZ" & quota_educ > 4 & quota_educ < 8 ~ 2,
+      cntry == "CZ" & quota_educ > 7 ~ 3,
+
+      cntry == "ES" & quota_educ > 0 & quota_educ < 7  ~ 1,
+      cntry == "ES" & quota_educ > 6 & quota_educ < 10 ~ 2,
+      cntry == "ES" & quota_educ > 9 ~ 3,
+
+      cntry == "SE" & quota_educ == 1 ~ 1,
+      cntry == "SE" & quota_educ > 1 & quota_educ < 4 ~ 2,
+      cntry == "SE" & quota_educ > 3 ~ 3,
+    )
+  )
+
+## v5 coerced the analysis columns to numeric inside the first analysis chunk
+## and turned cntry into a factor inside the fourth one; doing both once here
+## changes nothing but avoids repeating the work.
+data <- data %>%
+  mutate(across(all_of(c(policy_cols_all, predictor_cols)), as.numeric),
+         cntry = as.factor(cntry))
+
+## v5 rebuilt this country-standardised copy three times; it is identical each
+## time (scale() is applied column by column within country), so it is built once.
+data_standardized <- data %>%
+  group_by(cntry) %>%
+  mutate(across(all_of(c(policy_cols_all, predictor_cols)), ~ scale(.)[, 1])) %>%
+  ungroup()
+```
+
+<br><br>
+In this first part, we look at simple Spearman correlations between policies and basic individual predictors. Below is a heatmap plot displaying those correlations.
+
+```{r corr-compute, cache=TRUE, dependson="data-prep"}
+## One matrix call replaces the 16 x 16 rowwise() loop.  For a single pair of
+## variables, use = "pairwise.complete.obs" and use = "complete.obs" delete
+## exactly the same rows, so the coefficients are identical to v5.
+cor_matrix_std <- cor(as.matrix(data_standardized[policy_cols_all]),
+                      as.matrix(data_standardized[predictor_cols]),
+                      method = "spearman", use = "pairwise.complete.obs")
+
+cor_matrix_raw <- cor(as.matrix(data[policy_cols_all]),
+                      as.matrix(data[predictor_cols]),
+                      method = "spearman", use = "pairwise.complete.obs")
+
+as_cor_df <- function(m) {
+  data.frame(Policy      = rep(rownames(m), times = ncol(m)),
+             Predictor   = rep(colnames(m), each  = nrow(m)),
+             Correlation = as.vector(m),
+             stringsAsFactors = FALSE)
+}
+cor_df_std <- as_cor_df(cor_matrix_std)
+cor_df_raw <- as_cor_df(cor_matrix_raw)
+```
+
+```{r fig-heatmaps, results='asis', dependson="corr-compute"}
+make_heatmap <- function(df, limits, title,
+                         xlab = "Predictors", ylab = "Policies") {
+  df <- df %>%
+    mutate(Policy    = factor(Policy, levels = policy_cols_all,
+                              labels = policy_labels[policy_cols_all]),
+           Predictor = factor(Predictor, levels = predictor_cols,
+                              labels = predictor_labels[predictor_cols]))
+  ggplot(df, aes(x = Predictor, y = Policy, fill = Correlation)) +
+    geom_tile(color = "white") +
+    scale_fill_gradient2(low = "red", high = "green", mid = "white", midpoint = 0,
+                         limits = limits, name = "Spearman\nCorrelation") +
+    labs(x = xlab, y = ylab, title = title) +
+    theme_minimal() +
+    theme(axis.text.x  = element_text(angle = 45, hjust = 1),
+          axis.text.y  = element_text(size = 10),
+          plot.title   = element_text(size = 14, hjust = 0.5),
+          legend.position = "right",
+          panel.grid   = element_blank())
+}
+
+publish_ggplot(
+  make_heatmap(cor_df_std, c(-0.5, 0.5), "Spearman Correlation Heatmap"),
+  caption = "Spearman correlations between policy support and predictors, variables standardised within country.",
+  slug    = "corr_heatmap_standardized")
+
+publish_ggplot(
+  make_heatmap(cor_df_raw, c(-0.75, 0.75), "Spearman Correlation Heatmap"),
+  caption = "Spearman correlations between policy support and predictors, pooled sample without country standardisation.",
+  slug    = "corr_heatmap_raw")
+```
+
+<br><br>
+And then we sort the predictors based on which have the strongest mean correlation with given policies.
+
+```{r fig-heatmap-sorted, results='asis', dependson="corr-compute"}
+cor_df <- cor_df_std %>% mutate(AbsoluteCorrelation = abs(Correlation))
+
+mean_abs_corr_predictors <- cor_df %>%
+  group_by(Predictor) %>%
+  summarise(MeanAbsCorrelation = mean(AbsoluteCorrelation, na.rm = TRUE)) %>%
+  arrange(desc(MeanAbsCorrelation))
+
+mean_abs_corr_policies <- cor_df %>%
+  group_by(Policy) %>%
+  summarise(MeanAbsCorrelation = mean(AbsoluteCorrelation, na.rm = TRUE)) %>%
+  arrange(desc(MeanAbsCorrelation))
+
+sorted_predictor_levels <- mean_abs_corr_predictors$Predictor
+sorted_policy_levels    <- mean_abs_corr_policies$Policy
+
+cor_df_sorted <- cor_df %>%
+  mutate(Policy    = factor(Policy, levels = sorted_policy_levels,
+                            labels = policy_labels[sorted_policy_levels]),
+         Predictor = factor(Predictor, levels = sorted_predictor_levels,
+                            labels = predictor_labels[sorted_predictor_levels]))
+
+sorted_heatmap_plot <- ggplot(cor_df_sorted, aes(x = Predictor, y = Policy, fill = Correlation)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "red", high = "green", mid = "white", midpoint = 0,
+                       limits = c(-0.6, 0.6), name = "Spearman\nCorrelation") +
+  labs(x = "Predictors (sorted by mean absolute correlation)",
+       y = "Policies (sorted by mean absolute correlation)",
+       title = "Spearman Correlation Heatmap (Sorted by Mean Correlation)") +
+  theme_minimal() +
+  theme(axis.text.x  = element_text(angle = 45, hjust = 1),
+        axis.text.y  = element_text(size = 10),
+        plot.title   = element_text(size = 14, hjust = 0.5),
+        legend.position = "right",
+        panel.grid   = element_blank())
+
+publish_ggplot(sorted_heatmap_plot,
+  caption = "Spearman correlation heatmap, policies and predictors sorted by mean absolute correlation (country-standardised variables).",
+  slug    = "corr_heatmap_sorted")
+```
+
+<br><br>
+Here we regress general climate policy support on all the predictors and rank predictors based on the size of their standardized coefficient.
+
+```{r reg-compute, cache=TRUE, dependson="data-prep"}
+outcome_var <- "sec_order_me"
+
+formula_std <- as.formula(paste(outcome_var, "~", paste(predictor_cols, collapse = "+")))
+model_std   <- lm(formula_std, data = data_standardized)
+
+summary_model <- summary(model_std)
+standardized_coefficients <- coef(summary_model)[-1, ]
+
+significance_stars <- function(p) {
+  if (p < 0.001) "***" else if (p < 0.01) "**" else if (p < 0.05) "*" else ""
+}
+
+ranked_predictors_tab <- data.frame(
+  Predictor = rownames(standardized_coefficients),
+  Standardized_Coefficient = standardized_coefficients[, "Estimate"],
+  t_value = standardized_coefficients[, "t value"],
+  p_value = standardized_coefficients[, "Pr(>|t|)"]
+) %>%
+  mutate(Significance    = sapply(p_value, significance_stars),
+         Abs_Coefficient = abs(Standardized_Coefficient),
+         Label           = predictor_labels[Predictor]) %>%
+  arrange(desc(Abs_Coefficient)) %>%
+  select(Label, Standardized_Coefficient, t_value, Significance)
+```
+
+```{r tab-ranked-predictors, results='asis', dependson="reg-compute"}
+tab <- ranked_predictors_tab
+names(tab) <- c("Predictor", "Standardized Coefficient", "t-Value", "Significance")
+publish_table(tab,
+  caption = "Ranked predictors of general climate policy support: standardized coefficients, t-values and significance (variables standardised within country).",
+  slug    = "ranked_predictors_standardized",
+  note    = "Signif.: *** p < 0.001, ** p < 0.01, * p < 0.05.")
+```
+
+```{r percountry-compute, cache=TRUE, dependson="data-prep"}
+compute_correlations <- function(country_data_standardized) {
+  predictors <- country_data_standardized %>% select(all_of(predictor_cols)) %>% as.matrix()
+  policies   <- country_data_standardized %>% select(all_of(policy_cols_all)) %>% as.matrix()
+  cor_matrix <- cor(predictors, policies, method = "spearman", use = "pairwise.complete.obs")
+  rowMeans(abs(cor_matrix), na.rm = TRUE)
+}
+
+correlations_by_country <- data_standardized %>%
+  group_by(cntry) %>%
+  group_modify(~ tibble(Predictor = predictor_cols,
+                        MeanCorrelation = compute_correlations(.x)))
+
+ranked_predictors_cntry <- correlations_by_country %>%
+  group_by(cntry) %>%
+  arrange(desc(MeanCorrelation), .by_group = TRUE) %>%
+  mutate(Rank = row_number())
+
+overall_mean_corr <- ranked_predictors_cntry %>%
+  group_by(Predictor) %>%
+  summarise(OverallMeanCorrelation = mean(MeanCorrelation, na.rm = TRUE)) %>%
+  arrange(desc(OverallMeanCorrelation)) %>%
+  mutate(AggregateRank = row_number()) %>%
+  ungroup()
+
+final_table <- ranked_predictors_cntry %>%
+  left_join(overall_mean_corr %>% select(Predictor, AggregateRank), by = "Predictor") %>%
+  ungroup() %>%
+  select(AggregateRank, Predictor, cntry, Rank) %>%
+  pivot_wider(names_from = cntry, values_from = Rank) %>%
+  mutate(Predictor = factor(Predictor, levels = predictor_cols,
+                            labels = predictor_labels[predictor_cols])) %>%
+  arrange(AggregateRank)
+```
+
+```{r tab-percountry-ranks, results='asis', dependson="percountry-compute"}
+tab <- final_table %>% mutate(Predictor = as.character(Predictor)) %>% as.data.frame()
+names(tab)[1:2] <- c("Aggregate Rank", "Predictor")
+publish_table(tab,
+  caption = "Rank of each predictor by mean absolute Spearman correlation with the 16 policy items (15 specific policies and general support), per country and overall.",
+  slug    = "predictor_ranks_by_country",
+  bold    = "Aggregate Rank",
+  note    = "Rank 1 = strongest mean absolute correlation. Columns are country codes.")
+```
+
+<br><br>
+Lets us instead of looking on t values, consider Shapley decomposition which essentially quantifies explanatory value of all variables in our regression model
+
+As we find,
+
+according to Shapley decomposition which takes correlation between predictors explicitly into account (tests do not do that), it is second-order beliefs ranked first, climate worry ranked second,...and with a big gap trust in EU and biospheric values
+
+Note that I did Variance Inflation Factor test, and we have no multicollinearity here as variance inflation factors are well below conservative threshold of 5.
+This is an argument in favour of keeping both measures of trust to policy makers.
+Apparently trust to EU is a lot more important than to national governments.
+
+```{r shapley-general-compute, cache=TRUE, dependson="data-prep"}
+model <- lm(as.formula(paste("sec_order_me ~", paste(predictor_cols, collapse = " + "))),
+            data = data)
+
+model_summary_tab <- as.data.frame(coef(summary(model))) %>%
+  tibble::rownames_to_column("Term") %>%
+  mutate(Label = ifelse(Term %in% names(predictor_labels), predictor_labels[Term], Term)) %>%
+  select(Term, Label, Estimate, `Std. Error`, `t value`, `Pr(>|t|)`)
+model_fit_note <- sprintf(
+  "N = %d; R-squared = %.4f; adjusted R-squared = %.4f; F(%d, %d) = %.1f.",
+  length(residuals(model)), summary(model)$r.squared, summary(model)$adj.r.squared,
+  summary(model)$fstatistic[2], summary(model)$fstatistic[3], summary(model)$fstatistic[1])
+
+vif_tab <- data.frame(Term = names(car::vif(model)), VIF = as.numeric(car::vif(model))) %>%
+  mutate(Label = ifelse(Term %in% names(predictor_labels), predictor_labels[Term], Term)) %>%
+  select(Term, Label, VIF) %>%
+  arrange(desc(VIF))
+
+## Shapley decomposition of the R-squared of the model above
+Rpseudo    <- r2_full("sec_order_me", predictor_cols, data)
+shap_gen   <- shapley_r2("sec_order_me", predictor_cols, data)
+```
+
+```{r tab-fig-shapley-general, results='asis', dependson="shapley-general-compute"}
+tab <- model_summary_tab %>%
+  mutate(across(where(is.numeric), ~ round(.x, 4))) %>%
+  rename(Variable = Term, Predictor = Label, `Std. Error` = `Std. Error`,
+         `t value` = `t value`, `p value` = `Pr(>|t|)`)
+publish_table(tab,
+  caption = "OLS regression of general climate policy support on all predictors (unstandardised variables); this is the model decomposed below.",
+  slug    = "ols_general_support",
+  note    = model_fit_note)
+
+publish_table(vif_tab %>% mutate(VIF = round(VIF, 3)) %>% rename(Variable = Term, Predictor = Label),
+  caption = "Variance inflation factors for the regression in the preceding table.",
+  slug    = "vif_general_support",
+  note    = "All values are well below the conservative threshold of 5, i.e. no multicollinearity problem.")
+
+shap_gen_tab <- data.frame(
+  Variable = unname(predictor_labels[names(shap_gen)]),
+  `Shapley Contribution` = unname(shap_gen),
+  check.names = FALSE) %>%
+  arrange(desc(`Shapley Contribution`))
+
+publish_table(shap_gen_tab %>% mutate(`Shapley Contribution` = round(`Shapley Contribution`, 4)),
+  caption = "Shapley decomposition of the R-squared of general climate policy support.",
+  slug    = "shapley_general_support",
+  shade   = "Shapley Contribution",
+  note    = sprintf("Contributions sum to the model R-squared = %.4f.", Rpseudo))
+
+shap_gen_plot_df <- shap_gen_tab %>%
+  mutate(Variable = factor(Variable, levels = rev(Variable)))
+
+publish_ggplot(
+  ggplot(shap_gen_plot_df, aes(x = Variable, y = `Shapley Contribution`)) +
+    geom_col(fill = "steelblue") +
+    coord_flip() +
+    labs(title = "Shapley Value Decomposition of R\u00b2", x = NULL, y = "Contribution to R\u00b2") +
+    theme_minimal(base_size = 13),
+  caption = "Shapley value decomposition of the R-squared of general climate policy support.",
+  slug    = "shapley_general_support")
+```
+
+<br><br>
+Here we do Shapley decomposition for each of the 15 individual policies and rank predictors by importance
+
+Climate worry typically comes first, followed by second-order beliefs (SOBs) and trust in EU institutions. SOBs rank first for three policies: the car phase-out with exemptions, ETS heating and ETS agriculture; trust in EU institutions ranks first for general ETS support and the country beef tax.
+
+Notably, biospheric values are most important for the EU rail fund, and personal meat consumption matters for both beef policies: the country beef tax (4.5 points of R-squared) and the EU ban on intensive beef farming (4.7). Car use matters for the car phase-out without exemptions (1.9) but hardly for the variant with exemptions (0.2).
+
+```{r shapley-policies-compute, cache=TRUE, dependson=c("data-prep","shapley-general-compute")}
+shapley_results <- map_dfr(policy_cols, function(outcome) {
+  v <- shapley_r2(outcome, predictor_cols, data)
+  tibble(outcome   = outcome,
+         predictor = predictor_cols,
+         share     = unname(v[predictor_cols]),
+         rank      = rank(-unname(v[predictor_cols]), ties.method = "min"))
+})
+
+shapley_wide <- shapley_results %>%
+  select(outcome, predictor, share) %>%
+  pivot_wider(names_from = outcome, values_from = share)
+
+rank_wide <- shapley_results %>%
+  select(outcome, predictor, rank) %>%
+  pivot_wider(names_from = outcome, values_from = rank)
+
+## add the general-support column computed in the previous chunk
+shapley_wide_ext <- shapley_wide
+shapley_wide_ext$sec_order_me <- unname(shap_gen[shapley_wide$predictor])
+```
+
+```{r tab-shapley-policies, results='asis', dependson="shapley-policies-compute"}
+disp <- shapley_wide_ext
+disp$predictor <- unname(predictor_labels[disp$predictor])
+policy_cols_raw <- colnames(disp)[-1]
+colnames(disp)[-1] <- unname(specific_policy_labels_full[policy_cols_raw])
+
+disp <- disp %>%
+  mutate(avg_share = rowMeans(across(-predictor), na.rm = TRUE)) %>%
+  arrange(desc(avg_share)) %>%
+  select(-avg_share)
+
+num_cols <- setdiff(names(disp), "predictor")
+disp[num_cols] <- round(disp[num_cols], 3)
+names(disp)[1] <- "Predictor"
+
+publish_table(disp,
+  caption = "Shapley decomposition of the R-squared of each of the 15 specific policies and of general policy support.",
+  slug    = "shapley_by_policy",
+  shade   = num_cols,
+  font_size = 7,
+  note    = "Cell shading runs column by column from the smallest (white) to the largest (steel blue) contribution. Rows are sorted by the average contribution across policies.")
+```
+
+<br><br>
+we cluster 15 specific policies and one general into 6 clusters based on the role of different predictors in explaining their support.
+
+- General policy support stands out as a separate cluster: its predictors explain far more variance (R-squared 0.58) than for any specific policy.
+- General ETS support and the car phase-out without exemptions form a cluster with the highest explained variance among specific policies (0.37 and 0.30), driven jointly by climate worry, SOBs and trust in EU institutions.
+- The ETS extensions (transport, heating, agriculture), the car phase-out with exemptions and the country flight ticket tax form one cluster: moderate explained variance, with SOBs about as important as climate worry.
+- The two beef policies (country beef tax and EU ban on intensive beef farming) form their own cluster, the only one where personal meat consumption is a sizeable predictor.
+- The EU fossil-fuel ads ban, private flights ban, fossil-fuel profits tax, mandatory insulation and CBAM form a cluster led by climate worry, with biospheric values relatively important.
+- The EU railway fund is a cluster on its own: the only policy where biospheric and altruistic values outrank climate worry.
+
+```{r fig-policy-dendrogram, results='asis', dependson="shapley-policies-compute"}
+shapley_t <- t(as.matrix(shapley_wide_ext[, -1]))
+policy_names <- colnames(shapley_wide_ext[, -1])
+rownames(shapley_t) <- ifelse(policy_names %in% names(specific_policy_labels_full),
+                              specific_policy_labels_full[policy_names], policy_names)
+
+hc_pol   <- hclust(dist(shapley_t), method = "ward.D2")
+dend_pol <- as.dendrogram(hc_pol) %>%
+  color_branches(k = 6) %>%
+  set("labels_cex", 1.1) %>%
+  set("branches_lwd", 1.2)
+
+publish_baseplot(function() {
+  op <- par(mar = c(5, 4, 4, 18)); on.exit(par(op))
+  plot(dend_pol, horiz = TRUE,
+       main = "Clustering of Climate Policies and General Support by Shapley Profiles",
+       xlab = "Dissimilarity", cex.main = 1.2)
+}, caption = "Hierarchical clustering (Ward D2, k = 6) of the 15 specific policies and general policy support by their Shapley profiles.",
+   slug = "dendrogram_policies")
+```
+
+<br><br>
+Here we do Shapley decomposition for each of the 13countries in our sample and rank predictors by importance
+
+Observations:
+- Second order beliefs are clearly more important in Eastern European countries
+- Interesting to see that by country count climate worry dominates second order beliefs but since Eastern European countries have large sample sizes, the picture reverts on the whole sample
+
+```{r shapley-country-compute, cache=TRUE, dependson="data-prep"}
+country_list <- unique(data$cntry)
+
+shapley_results_country <- map_dfr(country_list, function(cntry_code) {
+  data_sub <- data %>% filter(cntry == cntry_code)
+  v <- shapley_r2("sec_order_me", predictor_cols, data_sub)
+  tibble(country   = cntry_code,
+         predictor = predictor_cols,
+         share     = unname(v[predictor_cols]),
+         rank      = rank(-unname(v[predictor_cols]), ties.method = "min"))
+})
+
+shapley_by_country <- shapley_results_country %>%
+  select(country, predictor, share) %>%
+  pivot_wider(names_from = country, values_from = share)
+```
+
+```{r tab-shapley-country, results='asis', dependson="shapley-country-compute"}
+numeric_rounded <- round(shapley_by_country[, -1], 3)
+disp <- data.frame(predictor = shapley_by_country$predictor, numeric_rounded, check.names = FALSE)
+disp$predictor <- unname(predictor_labels[disp$predictor])
+disp$avg_share <- rowMeans(numeric_rounded)
+disp <- disp %>% arrange(desc(avg_share)) %>% select(-avg_share)
+names(disp)[1] <- "Predictor"
+num_cols <- setdiff(names(disp), "Predictor")
+
+publish_table(disp,
+  caption = "Shapley decomposition of the R-squared of general climate policy support, estimated separately for each country.",
+  slug    = "shapley_by_country",
+  shade   = num_cols,
+  font_size = 8,
+  note    = "Cell shading runs column by column from the smallest (white) to the largest (steel blue) contribution.")
+```
+
+<br><br>
+Here we cluster countries by their Shapley profile in explaining general climate policy support
+
+We seem to have 7 clusters:
+
+Poland, Slovenia where SOBs are most important, more than climate worry
+
+Germany and Austria are the countries where trust in national and EU government are important
+
+Sweden, France and Denmark where biospheric value and political orientation are relatively more important is predicting  climate policy support
+
+Italy and Spain: relatively similar and high role of climate worry and SOBs but low of other factors
+
+Hungary special case with overall low R2 and climate worry in particular
+
+Greece special case with relatively low and equal role of climate worry and SOBs
+
+Czech Republic is a special case with age and trust in EU and national policy are important while climate worry not so much
+
+```{r fig-country-dendrogram, results='asis', dependson="shapley-country-compute"}
+shapley_matrix <- shapley_by_country[, -1]
+shapley_tc     <- t(as.matrix(shapley_matrix))
+
+hc_cntry   <- hclust(dist(shapley_tc), method = "ward.D2")
+dend_cntry <- as.dendrogram(hc_cntry) %>%
+  color_branches(k = 7) %>%
+  set("labels_cex", 1.1) %>%
+  set("branches_lwd", 1.2)
+
+publish_baseplot(function() {
+  op <- par(mar = c(5, 4, 4, 10)); on.exit(par(op))
+  plot(dend_cntry, horiz = TRUE,
+       main = "Clustering of Countries by Shapley Profiles",
+       xlab = "Dissimilarity")
+}, caption = "Hierarchical clustering (Ward D2, k = 7) of the 13 countries by their Shapley profiles for general climate policy support.",
+   slug = "dendrogram_countries")
+```
+
+<br><br>
+Robustness check if we include general climate policy support
+
+helps also to see which policies tend to be explained well or not by the general policy support:
+ETS general support, CBAM, car phase-out without exemptions, fossil-fuel profits tax and fossil-fuel ads ban
+
+Specific policies where general policy support is not such a strong predictor:
+Flight ticket tax, country beef tax, ETS agriculture and heating, and the EU ban on intensive beef farming
+
+General policy support is nonetheless the strongest predictor for all 15 specific policies.
+
+```{r shapley-policies-plus-compute, cache=TRUE, dependson="data-prep"}
+shapley_results_plus <- map_dfr(policy_cols, function(outcome) {
+  v <- shapley_r2(outcome, predictor_cols_plus, data)
+  tibble(outcome   = outcome,
+         predictor = predictor_cols_plus,
+         share     = unname(v[predictor_cols_plus]),
+         rank      = rank(-unname(v[predictor_cols_plus]), ties.method = "min"))
+})
+
+shapley_wide_plus <- shapley_results_plus %>%
+  select(outcome, predictor, share) %>%
+  pivot_wider(names_from = outcome, values_from = share)
+
+rank_wide_plus <- shapley_results_plus %>%
+  select(outcome, predictor, rank) %>%
+  pivot_wider(names_from = outcome, values_from = rank)
+```
+
+```{r tab-shapley-policies-plus, results='asis', dependson="shapley-policies-plus-compute"}
+disp <- shapley_wide_plus
+disp$predictor <- ifelse(disp$predictor %in% names(predictor_labels_short),
+                         predictor_labels_short[disp$predictor], disp$predictor)
+existing_cols <- colnames(disp)[-1]
+colnames(disp)[-1] <- ifelse(existing_cols %in% names(policy_labels_short),
+                             policy_labels_short[existing_cols], existing_cols)
+
+disp <- disp %>%
+  mutate(avg = rowMeans(across(where(is.numeric)), na.rm = TRUE)) %>%
+  arrange(desc(avg)) %>%
+  select(-avg)
+
+num_cols <- setdiff(names(disp), "predictor")
+disp[num_cols] <- round(disp[num_cols], 3)
+names(disp)[1] <- "Predictor"
+
+publish_table(disp,
+  caption = "Robustness check: Shapley decomposition of the R-squared of the 15 specific policies when general climate policy support is added to the predictors.",
+  slug    = "shapley_by_policy_with_general_support",
+  shade   = num_cols,
+  font_size = 7,
+  note    = "Cell shading runs column by column from the smallest (white) to the largest (steel blue) contribution.")
+```
+
+# Manuscript display items and numbers (v8)
+
+This section reproduces every display item and every number used in the
+manuscript draft "Climate Policy Support Reflects Beliefs About Others as Much
+as Climate Concern". It uses the exact Shapley results computed above. Tables
+are shown below and saved to `outputs/tables/`; figures are saved to
+`outputs/figures/` as .png and .pdf.
+
+Manuscript numbering:
+
+* Table 1 is conceptual (no data). Tables 2 and 3 and Figures 1 to 3 are in the main text.
+* Supplementary Tables A1 to A5 and Supplementary Figure A1 are in the Supplementary Information.
+* The section ends with a list of every number quoted in the manuscript text.
+
+```{r v8-setup}
+## country and policy names used in the manuscript
+cn_names <- c(AT = "Austria", CZ = "Czechia", DK = "Denmark", FR = "France", DE = "Germany",
+              GR = "Greece", HU = "Hungary", IT = "Italy", NL = "Netherlands", PL = "Poland",
+              SI = "Slovenia", ES = "Spain", SE = "Sweden")
+pol_short <- c(sec_order_me = "Climate policy in general", car_phase_all = "Car ban, no exemptions",
+               ETS_gen_support = "EU ETS", EU_pol_rail = "EU rail fund", CBAM = "Carbon border adjustment",
+               CNTY_pol_insu = "Insulation mandate", CNTY_pol_taxff = "Fossil-fuel profits tax",
+               EU_pol_pfli = "Private-plane ban", EU_pol_adban = "Fossil-fuel ad ban",
+               CNTY_pol_beef = "Beef tax", EU_pol_beef = "Intensive beef ban",
+               CNTY_pol_taxfly = "Flight tax", ETS_II_transp = "ETS road transport",
+               car_phase_exc = "Car ban, exemptions", ETS_II_heat = "ETS heating", ETS_II_ag = "ETS agriculture")
+pol_long <- c(sec_order_me = "Climate policy in general",
+              ETS_gen_support = "EU Emissions Trading System, general", ETS_II_transp = "ETS for road transport fuels",
+              ETS_II_heat = "ETS for heating fuels", ETS_II_ag = "ETS for agriculture",
+              CBAM = "Carbon border adjustment mechanism", car_phase_all = "Ban on new fossil-fuel car sales",
+              car_phase_exc = "Ban on new fossil-fuel car sales, with exemptions",
+              EU_pol_pfli = "EU ban on private fossil-fuel planes", EU_pol_adban = "EU ban on emissions-heavy advertising",
+              EU_pol_beef = "EU ban on intensive beef farming", CNTY_pol_beef = "National beef tax",
+              CNTY_pol_taxfly = "National flight tax", CNTY_pol_taxff = "National tax on fossil-fuel profits",
+              CNTY_pol_insu = "Mandatory insulation with subsidies", EU_pol_rail = "EU rail fund")
+
+## the four predictor clusters of Table 1
+blocks <- list(
+  "Personal concern and values" = c(clim_worry = "Climate worry", val_bio = "Biospheric values", val_alt = "Altruistic values"),
+  "Trust and beliefs about others" = c(sec_order_ppl = "Perceived policy support of others", gen_trust_EU = "Trust in EU institutions",
+                               gen_trust_cnty = "Trust in national institutions", sec_ord_clim_worry = "Perceived climate worry of others"),
+  "Personal stakes"        = c(food_consum = "Meat consumption", hh_inc_wth = "Household income", val_sen = "Self-enhancement values",
+                               car_use = "Car use", flight_freq = "Flying"),
+  "General demographics"   = c(poli_ori = "Political orientation", quota_group_educ = "Education", quota_age = "Age", quota_gndr = "Gender"))
+stopifnot(setequal(unlist(lapply(blocks, names)), predictor_cols))
+
+## Shapley matrix (in % of variance) -> table with cluster subtotal rows and R2 row
+## rows inside each cluster follow `row_order` (pooled order of general support)
+shapley_display <- function(M, row_order, extra_rows = NULL) {
+  out <- NULL
+  for (b in names(blocks)) {
+    r <- row_order[row_order %in% names(blocks[[b]])]
+    out <- rbind(out, data.frame(Predictor = toupper(b), t(round(colSums(M[r, , drop = FALSE]), 1)), check.names = FALSE),
+                 data.frame(Predictor = paste0("   ", blocks[[b]][r]), round(M[r, , drop = FALSE], 1), check.names = FALSE))
+  }
+  out <- rbind(extra_rows, out, data.frame(Predictor = "Full model, R2", t(round(colSums(M), 1)), check.names = FALSE))
+  rownames(out) <- NULL; out
+}
+
+## numbers reported in the text are collected here and listed at the end
+ms_numbers <- list()
+note_num <- function(key, value) ms_numbers[[key]] <<- value
+pct <- function(x) round(100 * x)
+```
+
+## Supplementary Tables A1 to A3: descriptive statistics
+
+```{r v8-desc, results='asis'}
+## ---------------------------------------------------------------- Table A1
+pol_rows <- c("sec_order_me", "ETS_gen_support", "ETS_II_transp", "ETS_II_heat", "ETS_II_ag", "CBAM",
+              "car_phase_all", "car_phase_exc", "EU_pol_pfli", "EU_pol_adban", "EU_pol_beef",
+              "CNTY_pol_beef", "CNTY_pol_taxfly", "CNTY_pol_taxff", "CNTY_pol_insu", "EU_pol_rail")
+desc_pol <- data.frame(Policy = unname(pol_long[pol_rows]),
+  Mean = sapply(pol_rows, function(v) mean(data[[v]])), SD = sapply(pol_rows, function(v) sd(data[[v]])),
+  `Opposed, %` = sapply(pol_rows, function(v) 100 * mean(data[[v]] <= 3)),
+  `Neutral, %` = sapply(pol_rows, function(v) 100 * mean(data[[v]] == 4)),
+  `In favour, %` = sapply(pol_rows, function(v) 100 * mean(data[[v]] >= 5)), check.names = FALSE)
+spec_avg <- rowMeans(data[, policy_cols])
+desc_pol <- rbind(desc_pol, data.frame(Policy = "Mean of the 15 specific policies", Mean = mean(spec_avg), SD = sd(spec_avg),
+                                       `Opposed, %` = NA, `Neutral, %` = NA, `In favour, %` = NA, check.names = FALSE))
+desc_pol[, 2:3] <- round(desc_pol[, 2:3], 2); desc_pol[, 4:6] <- round(desc_pol[, 4:6])
+rownames(desc_pol) <- NULL
+publish_table(desc_pol, caption = "Supplementary Table A1: support for climate policy in general and for the 15 specific policies, pooled sample (1 strongly opposed to 7 strongly in favour; opposed 1-3, neutral 4, in favour 5-7; unweighted, N = 19,328).",
+              slug = "ms_A1_desc_policies")
+
+## ---------------------------------------------------------------- Table A2
+cnt_row <- function(lab, idx) { g <- data$sec_order_me[idx]; s <- spec_avg[idx]
+  data.frame(Country = lab, N = sum(idx), `General support, mean` = round(mean(g), 2), `General support, SD` = round(sd(g), 2),
+             `General support, in favour %` = round(100 * mean(g >= 5)), `Specific policies, mean` = round(mean(s), 2),
+             `Specific policies, SD` = round(sd(s), 2), check.names = FALSE) }
+desc_cnt <- rbind(do.call(rbind, lapply(names(cn_names)[order(cn_names)], function(k) cnt_row(cn_names[[k]], data$cntry == k))),
+                  cnt_row("All countries", rep(TRUE, nrow(data))))
+publish_table(desc_cnt, caption = "Supplementary Table A2: support for climate policy in general and average support for the 15 specific policies, by country (unweighted).",
+              slug = "ms_A2_desc_countries")
+
+## ---------------------------------------------------------------- Table A3
+desc_data <- data
+desc_data$woman <- ifelse(desc_data$quota_gndr %in% 1:2, as.numeric(desc_data$quota_gndr == 2), NA)
+a3_rows <- list(
+  "Personal concern and values" = list(c("Climate worry", "clim_worry", "1-5"), c("Biospheric values", "val_bio", "1-6"), c("Altruistic values", "val_alt", "1-6")),
+  "Trust and beliefs about others" = list(c("Trust in EU institutions", "gen_trust_EU", "1-7"), c("Trust in national institutions", "gen_trust_cnty", "1-7"),
+     c("Perceived climate policy support of other citizens", "sec_order_ppl", "1-7"), c("Perceived climate worry of other citizens", "sec_ord_clim_worry", "1-5")),
+  "Personal stakes" = list(c("Self-enhancement values", "val_sen", "1-6"), c("Household income, country decile group", "hh_inc_wth", "1-11"),
+     c("Car use, never to every day", "car_use", "0-5"), c("Private flights in 2023, number", "flight_freq", "0-100"), c("Meat consumption, days per week", "food_consum", "0-7")),
+  "General demographics" = list(c("Political orientation, left to right", "poli_ori", "1-11"), c("Education, low to high", "quota_group_educ", "1-3"),
+     c("Age group, 18-29 to 60-74", "quota_age", "1-5"), c("Gender, share of women", "woman", "0-1")))
+a3_df <- NULL
+for (b in names(a3_rows)) for (r in a3_rows[[b]]) { x <- desc_data[[r[2]]]; x <- x[!is.na(x)]
+  a3_df <- rbind(a3_df, data.frame(Cluster = b, Predictor = r[1], Range = r[3], Mean = round(mean(x), 2), SD = round(sd(x), 2), N = length(x))) }
+publish_table(a3_df, caption = "Supplementary Table A3: descriptive statistics of the 16 predictors, grouped as in Table 1 (unweighted).",
+              slug = "ms_A3_desc_predictors",
+              note = sprintf("Household income is missing for %d respondents; %d%% took no private flight in 2023; gender is shown for the %d respondents who identified as a man or a woman.",
+                             sum(is.na(desc_data$hh_inc_wth)), pct(mean(desc_data$flight_freq == 0)), sum(!is.na(desc_data$woman))))
+
+note_num("General support: opposed / neutral / in favour (%)", paste(desc_pol[1, 4:6], collapse = " / "))
+note_num("Mean of the 15 specific policies", sprintf("%.2f", mean(spec_avg)))
+note_num("Specific policies with a lower mean than general support", sum(desc_pol$Mean[2:16] < desc_pol$Mean[1]))
+note_num("Very or extremely worried (%)", pct(mean(data$clim_worry >= 4)))
+note_num("Distrust EU / national institutions, 1-3 (%)", paste(pct(mean(data$gen_trust_EU <= 3)), pct(mean(data$gen_trust_cnty <= 3)), sep = " / "))
+note_num("Trust EU / national institutions, 5-7 (%)", paste(pct(mean(data$gen_trust_EU >= 5)), pct(mean(data$gen_trust_cnty >= 5)), sep = " / "))
+note_num("Political orientation at the midpoint 6 (%)", pct(mean(data$poli_ori == 6)))
+```
+
+## Supplementary Table A4 and Figure 2: own versus perceived views
+
+```{r v8-gaps, results='asis'}
+cmp <- list(c("Own support minus perceived support of the average citizen", "sec_order_me", "sec_order_ppl"),
+            c("Own support minus perceived support of the average politician", "sec_order_me", "sec_order_polit"),
+            c("Perceived support of the average politician minus that of the average citizen", "sec_order_polit", "sec_order_ppl"),
+            c("Own climate worry minus perceived worry of the average citizen", "clim_worry", "sec_ord_clim_worry"))
+a4_df <- do.call(rbind, lapply(cmp, function(c4) { x <- data[[c4[2]]] - data[[c4[3]]]; tt <- t.test(x)
+  data.frame(Comparison = c4[1], `Mean difference` = round(mean(x), 2), `95% CI, low` = round(tt$conf.int[1], 2),
+             `95% CI, high` = round(tt$conf.int[2], 2), t = round(unname(tt$statistic), 2), d_z = round(mean(x) / sd(x), 2), check.names = FALSE) }))
+publish_table(a4_df, caption = "Supplementary Table A4: own views compared with perceived views of the average citizen and politician; paired t-tests, df = 19,327, all P < 0.001 (d_z = mean difference / SD of differences).",
+              slug = "ms_A4_sob_gaps")
+
+note_num("In favour: self / perceived average citizen / perceived average politician (%)",
+         paste(pct(mean(data$sec_order_me >= 5)), pct(mean(data$sec_order_ppl >= 5)), pct(mean(data$sec_order_polit >= 5)), sep = " / "))
+note_num("Very or extremely worried: self / perceived average citizen (%)",
+         paste(pct(mean(data$clim_worry >= 4)), pct(mean(data$sec_ord_clim_worry >= 4)), sep = " / "))
+note_num("Rate citizens' support below / above own (%)",
+         paste(pct(mean(data$sec_order_me > data$sec_order_ppl)), pct(mean(data$sec_order_me < data$sec_order_ppl)), sep = " / "))
+
+## Figure 2: share in favour / very worried, own versus perceived average citizen, by country
+share_pair <- function(df, own, oth, cut) data.frame(own = mean(df[[own]] >= cut), other = mean(df[[oth]] >= cut))
+gap_panel <- function(own, oth, cut, panel) {
+  r <- bind_rows(lapply(names(cn_names), function(k) cbind(country = cn_names[[k]], share_pair(data[data$cntry == k, ], own, oth, cut))))
+  rbind(r, cbind(country = "All countries", share_pair(data, own, oth, cut))) %>% mutate(panel = panel) }
+d_gap <- rbind(gap_panel("sec_order_me", "sec_order_ppl", 5, "a  In favour of climate policy"),
+               gap_panel("clim_worry", "sec_ord_clim_worry", 4, "b  Very or extremely worried"))
+ord_gap <- d_gap %>% filter(panel == "a  In favour of climate policy", country != "All countries") %>% arrange(own - other) %>% pull(country)
+d_gap$country <- factor(d_gap$country, levels = c(ord_gap, "All countries"))
+d_gap_long <- d_gap %>% pivot_longer(c(own, other), names_to = "who") %>%
+  mutate(who = factor(ifelse(who == "own", "Respondents themselves", "Perceived average citizen"),
+                      levels = c("Respondents themselves", "Perceived average citizen")))
+fig_gaps <- ggplot(d_gap, aes(y = country)) +
+  geom_segment(aes(x = other, xend = own, yend = country), colour = "grey70", linewidth = 1.6) +
+  geom_point(data = d_gap_long, aes(x = value, shape = who, fill = who), size = 2.6, colour = "#2166AC") +
+  geom_text(aes(x = own + 0.02, label = sprintf("%.0f", 100 * own)), hjust = 0, size = 2.8, colour = "#2166AC") +
+  geom_text(aes(x = other - 0.02, label = sprintf("%.0f", 100 * other)), hjust = 1, size = 2.8, colour = "grey35") +
+  scale_shape_manual(values = c(21, 21), name = NULL) + scale_fill_manual(values = c("#2166AC", "white"), name = NULL) +
+  scale_x_continuous(limits = c(0, 0.8), labels = function(x) paste0(100 * x, "%")) +
+  facet_wrap(~ panel, ncol = 2) + labs(x = "Share of respondents", y = NULL) + theme_minimal(base_size = 11) +
+  theme(legend.position = "top", panel.grid.minor = element_blank(), panel.grid.major.y = element_blank(),
+        strip.text = element_text(hjust = 0, face = "bold"), panel.spacing.x = unit(14, "pt"))
+publish_ggplot(fig_gaps, caption = "Manuscript Figure 2: own versus perceived views of the average citizen, by country.",
+               slug = "ms_fig2_own_vs_perceived", width = 7.2, height = 4.6)
+gp <- d_gap %>% filter(country != "All countries", panel == "a  In favour of climate policy") %>% mutate(gap = round(100 * (own - other))) %>% arrange(gap)
+note_num("Gap in favour, percentage points, by country (smallest to largest)", paste(gp$country, gp$gap, collapse = ", "))
+```
+
+## Figure 1: support across the 15 policies
+
+Policies are ordered by the share in favour; climate policy in general is shown on top.
+
+```{r v8-fig1-support, results='asis'}
+d_sup <- bind_rows(lapply(names(pol_short), function(v) { x <- data[[v]]
+  data.frame(var = v, opp = mean(x <= 3), neu = mean(x == 4), fav = mean(x >= 5)) })) %>%
+  mutate(cluster = ifelse(var == "sec_order_me", "General", "Specific")) %>%
+  mutate(label = ifelse(var == "ETS_gen_support", "EU Emissions Trading System", pol_short[var])) %>%
+  arrange(desc(cluster), fav) %>%
+  mutate(cluster = factor(cluster, levels = c("General", "Specific")), label = factor(label, levels = unique(label)))
+seg_sup <- with(d_sup, rbind(
+  data.frame(label, cluster, cat = "Opposed",   xmin = -opp - neu / 2, xmax = -neu / 2),
+  data.frame(label, cluster, cat = "Neutral",   xmin = -neu / 2,       xmax = neu / 2),
+  data.frame(label, cluster, cat = "In favour", xmin = neu / 2,        xmax = neu / 2 + fav)))
+seg_sup$cat <- factor(seg_sup$cat, levels = c("Opposed", "Neutral", "In favour"))
+fig_support <- ggplot(seg_sup) +
+  geom_rect(aes(xmin = xmin, xmax = xmax, ymin = as.numeric(label) - 0.36, ymax = as.numeric(label) + 0.36, fill = cat)) +
+  geom_text(data = d_sup, aes(x = -opp - neu / 2 - 0.015, y = as.numeric(label), label = sprintf("%.0f", 100 * opp)), hjust = 1, size = 3, colour = "#B2182B") +
+  geom_text(data = d_sup, aes(x = neu / 2 + fav + 0.015, y = as.numeric(label), label = sprintf("%.0f", 100 * fav)), hjust = 0, size = 3, colour = "#2166AC") +
+  geom_vline(xintercept = 0, colour = "grey30", linewidth = 0.3) +
+  scale_y_continuous(breaks = seq_along(levels(d_sup$label)), labels = levels(d_sup$label), expand = c(0.01, 0.01)) +
+  scale_x_continuous(limits = c(-0.82, 0.92), breaks = seq(-0.75, 0.75, 0.25), labels = function(x) paste0(abs(100 * x), "%")) +
+  scale_fill_manual(values = c(Opposed = "#D6604D", Neutral = "#D9D9D9", "In favour" = "#4393C3"), name = NULL) +
+  facet_grid(cluster ~ ., scales = "free_y", space = "free_y") +
+  labs(x = "Share of respondents", y = NULL) + theme_minimal(base_size = 11) +
+  theme(legend.position = "top", panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+        strip.text.y = element_blank(), panel.spacing.y = unit(10, "pt"))
+publish_ggplot(fig_support, caption = "Manuscript Figure 1: support for climate policy in general and for the 15 specific policies, ordered by the share in favour.",
+               slug = "ms_fig1_support_policies", width = 7.2, height = 5.6)
+```
+
+## Table 2: Shapley decomposition of general support, pooled and by country
+
+```{r v8-table2, results='asis'}
+S_gen <- cbind(Pooled = shap_gen[predictor_cols],
+               as.matrix(shapley_by_country[match(predictor_cols, shapley_by_country$predictor), names(cn_names)])) * 100
+rownames(S_gen) <- predictor_cols
+## countries from left to right: climate worry minus perceived support of others
+cnt_ord <- names(sort(S_gen["clim_worry", -1] - S_gen["sec_order_ppl", -1], decreasing = TRUE))
+S_gen <- S_gen[, c("Pooled", cnt_ord)]
+row_order_gen <- rownames(S_gen)[order(-S_gen[, 1])]
+t2_df <- shapley_display(S_gen, row_order_gen)
+publish_table(t2_df, caption = "Manuscript Table 2: Shapley values for general climate policy support, in % of variance, pooled and by country. Countries are ordered by how much more variance climate worry explains than perceived support of others; capitals mark cluster subtotals.",
+              slug = "ms_table2_shapley_general", shade = colnames(S_gen), font_size = 7)
+
+blk_sum <- sapply(blocks, function(b) colSums(S_gen[names(b), , drop = FALSE]))
+r2_cnt <- colSums(S_gen[, -1])
+note_num("General support: R2 pooled; lowest and highest country", sprintf("%.1f; %s %.1f, %s %.1f", sum(S_gen[, 1]),
+  cn_names[names(which.min(r2_cnt))], min(r2_cnt), cn_names[names(which.max(r2_cnt))], max(r2_cnt)))
+note_num("General support, cluster shares pooled (concern and values / trust and beliefs about others / stakes / demographics)", paste(sprintf("%.1f", blk_sum["Pooled", ]), collapse = " / "))
+note_num("Perceived support / climate worry / trust in EU, pooled", paste(sprintf("%.1f", S_gen[c("sec_order_ppl", "clim_worry", "gen_trust_EU"), 1]), collapse = " / "))
+top1 <- apply(S_gen[, -1], 2, function(z) rownames(S_gen)[which.max(z)])
+note_num("Countries where climate worry is the strongest predictor", sprintf("%d: %s", sum(top1 == "clim_worry"), paste(cn_names[names(top1)[top1 == "clim_worry"]], collapse = ", ")))
+note_num("Countries where perceived support is the strongest predictor", paste(cn_names[names(top1)[top1 == "sec_order_ppl"]], collapse = ", "))
+top2 <- apply(S_gen[, -1], 2, function(z) setequal(rownames(S_gen)[order(-z)][1:2], c("clim_worry", "sec_order_ppl")))
+note_num("Countries where worry and perceived support are the two strongest predictors", sum(top2))
+note_num("Climate worry above 20 / below 13 (% of variance)", paste(paste(cn_names[names(which(S_gen["clim_worry", -1] > 20))], collapse = ", "),
+                                                               paste(cn_names[names(which(S_gen["clim_worry", -1] < 13))], collapse = ", "), sep = " / "))
+note_num("Perceived support above 20 / below 13 (% of variance)", paste(paste(cn_names[names(which(S_gen["sec_order_ppl", -1] > 20))], collapse = ", "),
+                                                                   paste(cn_names[names(which(S_gen["sec_order_ppl", -1] < 13))], collapse = ", "), sep = " / "))
+rk_bio <- apply(-S_gen, 2, rank)["val_bio", ]
+note_num("Rank of biospheric values: pooled; range across countries", sprintf("%d; %d to %d", rk_bio[1], min(rk_bio[-1]), max(rk_bio[-1])))
+soc_gt <- rownames(blk_sum)[-1][blk_sum[-1, 2] > blk_sum[-1, 1]]
+note_num("Countries where trust and beliefs about others exceed personal concern and values", sprintf("%d: %s", length(soc_gt), paste(cn_names[soc_gt], collapse = ", ")))
+trust_tot <- sort(colSums(S_gen[c("gen_trust_EU", "gen_trust_cnty"), -1]), decreasing = TRUE)
+note_num("Trust in EU + national institutions, by country", paste(sprintf("%s %.1f", cn_names[names(trust_tot)], trust_tot), collapse = ", "))
+note_num("Trust in EU exceeds trust in national institutions in every country", all(S_gen["gen_trust_EU", -1] > S_gen["gen_trust_cnty", -1]))
+note_num("Personal stakes: pooled; highest country", sprintf("%.1f; %.1f", blk_sum["Pooled", 3], max(blk_sum[-1, 3])))
+note_num("Correlation of general support with perceived support / climate worry", paste(round(cor(data$sec_order_me, data$sec_order_ppl), 2), round(cor(data$sec_order_me, data$clim_worry), 2), sep = " / "))
+```
+
+## Supplementary Table A6: standardized coefficients of the general-support model
+
+```{r v8-tableA6, results="asis"}
+sc <- coef(summary(model_std))[-1, ]
+a6 <- NULL
+for (b in names(blocks)) for (v in names(blocks[[b]])) {
+  be <- sc[v, "Estimate"]; se <- sc[v, "Std. Error"]
+  a6 <- rbind(a6, data.frame(Cluster = b, Predictor = blocks[[b]][[v]], beta = round(be, 3), `95% CI, low` = round(be - 1.96 * se, 3),
+                             `95% CI, high` = round(be + 1.96 * se, 3), t = round(sc[v, "t value"], 2), P = signif(sc[v, "Pr(>|t|)"], 2), check.names = FALSE)) }
+publish_table(a6, caption = sprintf("Supplementary Table A6: standardized coefficients of general climate policy support on the 16 predictors (variables standardized within country; N = %d).", nobs(model_std)),
+              slug = "ms_A6_coefficients")
+note_num("Regression N (complete cases)", nobs(model_std))
+```
+
+## Figure 3: countries clustered by their Shapley profiles
+
+```{r v8-fig3-countries, results='asis'}
+X_cnt <- t(S_gen[, -1]); rownames(X_cnt) <- cn_names[rownames(X_cnt)]
+hc_cnt8 <- hclust(dist(X_cnt), "ward.D2"); cl_cnt8 <- cutree(hc_cnt8, 3)
+ordl <- hc_cnt8$labels[hc_cnt8$order]; ord_cl <- unique(cl_cnt8[ordl])
+pal3 <- setNames(c("#1B9E77", "#7570B3", "#D95F02"), ord_cl)
+dend_cnt8 <- as.dendrogram(hc_cnt8) %>% set("branches_k_color", k = 3, value = pal3[as.character(ord_cl)]) %>%
+  set("labels_colors", value = pal3[as.character(cl_cnt8[ordl])]) %>% set("branches_lwd", 1.8) %>% set("labels_cex", 0.95)
+B_cnt <- blk_sum[-1, 1:2]; rownames(B_cnt) <- cn_names[rownames(B_cnt)]
+cols_blk <- c(caring = "#2166AC", socio = "#B2182B")
+draw_fig3 <- function() {
+  layout(matrix(1:2, 1), widths = c(1.55, 1)); par(family = "sans", yaxs = "i")
+  par(mar = c(4.2, 1, 3.6, 6.3)); plot(dend_cnt8, horiz = TRUE, xlab = "Ward linkage distance", ylim = c(0.5, 13.5))
+  mtext("a", side = 3, adj = 0, line = 2.2, font = 2, cex = 1.2)
+  par(mar = c(4.2, 0, 3.6, 1)); y <- seq_along(ordl); v <- B_cnt[ordl, ]
+  plot(NA, xlim = c(0, 40), ylim = c(0.5, 13.5), yaxt = "n", xlab = "% of variance explained", bty = "n")
+  abline(v = seq(0, 40, 10), col = "grey90")
+  rect(0, y + 0.04, v[, 1], y + 0.36, col = cols_blk["caring"], border = NA)
+  rect(0, y - 0.36, v[, 2], y - 0.04, col = cols_blk["socio"], border = NA)
+  mtext("b", side = 3, adj = -0.05, line = 2.2, font = 2, cex = 1.2)
+  legend(x = 2, y = 15.1, c("Personal concern and values", "Trust and beliefs about others"), fill = cols_blk, border = NA, bty = "n", cex = 0.8, xpd = NA, y.intersp = 0.9)
+}
+publish_baseplot(draw_fig3, caption = "Manuscript Figure 3: countries clustered by their Shapley profiles for general support (a), with the variance explained by personal concern and values and by trust and beliefs about others (b).",
+                 slug = "ms_fig3_country_clusters", width = 7.2, height = 5)
+note_num("Country clusters (Ward, k = 3)", paste(sapply(split(names(cl_cnt8), cl_cnt8), paste, collapse = ", "), collapse = " | "))
+for (m in c("complete", "average")) note_num(paste("Country clusters,", m, "linkage"),
+  paste(sapply(split(rownames(X_cnt), cutree(hclust(dist(X_cnt), m), 3)), paste, collapse = ", "), collapse = " | "))
+note_num("Ward merge heights, largest six", paste(round(rev(hc_cnt8$height)[1:6], 1), collapse = ", "))
+gap_blk <- B_cnt[, 1] - B_cnt[, 2]
+note_num("Concern and values minus trust and beliefs about others, pp, by country", paste(sprintf("%s %.1f", names(sort(gap_blk, decreasing = TRUE)), sort(gap_blk, decreasing = TRUE)), collapse = ", "))
+```
+
+## Table 3 and Supplementary Figure A1: the 15 specific policies
+
+```{r v8-table3, results='asis'}
+## Shapley profiles of the 15 specific policies and general support, in % of variance
+S_pol <- as.matrix(shapley_wide_ext[, -1]) * 100
+rownames(S_pol) <- shapley_wide_ext$predictor
+hc_pol8 <- hclust(dist(t(S_pol)), method = "ward.D2")
+cl_pol8 <- cutree(hc_pol8, 6)
+pol_order <- hc_pol8$labels[hc_pol8$order]
+u_cl <- unique(cl_pol8[pol_order])
+cl_letter <- setNames(rep("General", length(u_cl)), u_cl)
+cl_letter[as.character(setdiff(u_cl, cl_pol8["sec_order_me"]))] <- LETTERS[seq_len(length(u_cl) - 1)]
+policy_cluster <- setNames(cl_letter[as.character(cl_pol8[pol_order])], pol_order)
+
+S_spec <- S_pol[predictor_cols, pol_order]
+t3_df <- shapley_display(S_spec, row_order_gen)
+names(t3_df)[-1] <- paste0(policy_cluster[colnames(S_spec)], ": ", pol_short[colnames(S_spec)])
+publish_table(t3_df, caption = "Manuscript Table 3: Shapley values for the 15 specific policies and, for comparison, general support, in % of variance; columns are ordered by the policy clusters A to E.",
+              slug = "ms_table3_shapley_specific", shade = names(t3_df)[-1], font_size = 6)
+
+## Supplementary Figure A1: policy dendrogram
+pal6 <- setNames(c("#4D4D4D", "#2166AC", "#1B9E77", "#D95F02", "#7570B3", "#E7298A")[seq_along(u_cl)], u_cl)
+dend_pol8 <- as.dendrogram(hc_pol8)
+labels(dend_pol8) <- pol_short[labels(dend_pol8)]
+dend_pol8 <- dend_pol8 %>% set("branches_k_color", k = 6, value = pal6[as.character(u_cl)]) %>%
+  set("labels_colors", value = pal6[as.character(cl_pol8[pol_order])]) %>% set("branches_lwd", 1.6) %>% set("labels_cex", 0.85)
+draw_figA1 <- function() {
+  par(mar = c(4, 1, 1, 13), family = "sans"); plot(dend_pol8, horiz = TRUE, xlab = "Ward linkage distance")
+  pos <- seq_along(pol_order); g <- cl_pol8[pol_order]
+  for (k in u_cl) if (cl_letter[as.character(k)] != "General")
+    mtext(cl_letter[as.character(k)], side = 4, line = 11.5, at = mean(pos[g == k]), las = 1, font = 2, col = pal6[as.character(k)], cex = 1.1)
+}
+publish_baseplot(draw_figA1, caption = "Supplementary Figure A1: hierarchical clustering of the 15 specific policies and general support by their Shapley profiles (Ward's linkage).",
+                 slug = "ms_figA1_policy_dendrogram", width = 7, height = 5.2)
+
+## robustness of the policy clusters
+ari <- function(a, b) { tab <- table(a, b); n <- sum(tab); s <- function(x) sum(choose(x, 2))
+  e <- s(rowSums(tab)) * s(colSums(tab)) / choose(n, 2); (s(tab) - e) / ((s(rowSums(tab)) + s(colSums(tab))) / 2 - e) }
+note_num("Policy clusters (Ward, k = 6)", paste(sapply(split(pol_short[names(policy_cluster)], policy_cluster), paste, collapse = ", "), collapse = " | "))
+for (m in c("complete", "average")) { cm <- cutree(hclust(dist(t(S_pol)), m), 6)
+  note_num(paste("Policy clusters,", m, "linkage (adjusted Rand index with Ward)"),
+           sprintf("%.2f: %s", ari(cl_pol8, cm), paste(sapply(split(pol_short[names(cm)], cm), paste, collapse = ", "), collapse = " | "))) }
+
+## numbers in the specific-policy paragraphs
+sp <- S_spec[, colnames(S_spec) != "sec_order_me"]
+r2_spec <- colSums(sp)
+note_num("Specific policies: R2 lowest, highest, mean", sprintf("%s %.1f, %s %.1f, %.1f", pol_short[names(which.min(r2_spec))], min(r2_spec),
+  pol_short[names(which.max(r2_spec))], max(r2_spec), mean(r2_spec)))
+stakes_spec <- sort(colSums(sp[names(blocks[["Personal stakes"]]), ]), decreasing = TRUE)
+note_num("Personal stakes, by policy", paste(sprintf("%s %.1f", pol_short[names(stakes_spec)], stakes_spec), collapse = ", "))
+note_num("Meat consumption: beef tax / intensive beef ban / general support", paste(sprintf("%.1f", S_pol["food_consum", c("CNTY_pol_beef", "EU_pol_beef", "sec_order_me")]), collapse = " / "))
+note_num("Beef tax: meat consumption / trust in EU / climate worry", paste(sprintf("%.1f", S_pol[c("food_consum", "gen_trust_EU", "clim_worry"), "CNTY_pol_beef"]), collapse = " / "))
+note_num("Car use: car ban without exemptions", sprintf("%.1f", S_pol["car_use", "car_phase_all"]))
+top_sp <- apply(sp, 2, function(z) rownames(sp)[which.max(z)])
+note_num("Policies where climate worry ranks first", sprintf("%d of 15", sum(top_sp == "clim_worry")))
+note_num("Policies where perceived support ranks first", paste(pol_short[names(top_sp)[top_sp == "sec_order_ppl"]], collapse = ", "))
+note_num("Average across specific policies: worry / perceived support / trust in EU", paste(sprintf("%.1f", rowMeans(sp)[c("clim_worry", "sec_order_ppl", "gen_trust_EU")]), collapse = " / "))
+note_num("Highest worry share across specific policies", sprintf("%s %.1f", pol_short[names(which.max(sp["clim_worry", ]))], max(sp["clim_worry", ])))
+note_num("EU rail fund: biospheric / altruistic / worry", paste(sprintf("%.1f", S_pol[c("val_bio", "val_alt", "clim_worry"), "EU_pol_rail"]), collapse = " / "))
+```
+
+## Supplementary Table A5: specific policies with general support as a predictor
+
+```{r v8-tableA5, results='asis'}
+S_plus <- as.matrix(shapley_wide_plus[, -1]) * 100; rownames(S_plus) <- shapley_wide_plus$predictor
+spec_order <- setdiff(pol_order, "sec_order_me")
+S_plus <- S_plus[c("sec_order_me", predictor_cols), spec_order]
+r2_with <- colSums(S_plus); r2_without <- colSums(S_pol[predictor_cols, spec_order])
+gen_row <- data.frame(Predictor = "CLIMATE POLICY IN GENERAL", t(round(S_plus["sec_order_me", ], 1)), check.names = FALSE)
+a5_df <- shapley_display(S_plus[predictor_cols, ], row_order_gen, extra_rows = gen_row)
+a5_df[a5_df$Predictor == "Full model, R2", -1] <- round(r2_with, 1)
+a5_df <- rbind(a5_df,
+  data.frame(Predictor = "Model without general support, R2", t(round(r2_without, 1)), check.names = FALSE),
+  data.frame(Predictor = "Increase in R2", t(round(r2_with - r2_without, 1)), check.names = FALSE))
+names(a5_df)[-1] <- paste0(policy_cluster[spec_order], ": ", pol_short[spec_order])
+publish_table(a5_df, caption = "Supplementary Table A5: Shapley values for the 15 specific policies when general climate policy support is added as a predictor, in % of variance.",
+              slug = "ms_A5_shapley_withgeneral", shade = names(a5_df)[-1], font_size = 6)
+
+gs <- S_plus["sec_order_me", ]; inc <- r2_with - r2_without
+note_num("General support ranks first for every specific policy", all(apply(S_plus, 2, which.max) == 1))
+note_num("General support as predictor: mean; lowest; highest", sprintf("%.1f; %s %.1f; %s %.1f", mean(gs), pol_short[names(which.min(gs))], min(gs), pol_short[names(which.max(gs))], max(gs)))
+note_num("Increase in R2: mean; lowest; highest", sprintf("%.2f; %s %.1f; %s %.1f", mean(inc), pol_short[names(which.min(inc))], min(inc), pol_short[names(which.max(inc))], max(inc)))
+note_num("Highest R2 with general support", sprintf("%s %.1f", pol_short[names(which.max(r2_with))], max(r2_with)))
+
+avg_without <- rowMeans(S_pol[predictor_cols, spec_order]); avg_with <- rowMeans(S_plus[predictor_cols, ])
+drop_tab <- data.frame(Predictor = unname(predictor_labels[predictor_cols]), `Without general support` = round(avg_without, 2),
+                       `With general support` = round(avg_with, 2), `Loss, %` = round(100 * (avg_without - avg_with) / avg_without, 1), check.names = FALSE)
+drop_tab <- drop_tab[order(-drop_tab[[2]]), ]; rownames(drop_tab) <- NULL
+publish_table(drop_tab, caption = "Average Shapley value across the 15 specific policies without and with general support as a predictor, in % of variance, and the relative loss.",
+              slug = "ms_loss_with_general")
+```
+
+## Numbers reported in the manuscript text
+
+```{r v8-numbers, results='asis'}
+cat(paste0("* **", names(ms_numbers), ":** ", unlist(lapply(ms_numbers, as.character)), "\n"), sep = "")
+```
+
+# Verification that the results are unchanged
+
+The Shapley values above come from the fast exact algorithm described in the
+header. Setting `verify_shapley: TRUE` in the YAML header re-computes one
+decomposition with the original `shapley()` package on top of `lm()` and reports
+the largest absolute difference. A reduced set of eight predictors is used so
+that the slow reference finishes in about a minute rather than in hours.
+
+```{r verify-shapley, eval=params$verify_shapley, results='asis'}
+library(shapley)
+verify_cols <- predictor_cols[1:8]
+
+reg_pformula <- function(factors) {
+  if (length(factors) == 0) return(0)
+  summary(lm(paste("sec_order_me ~", paste(factors, collapse = "+")), data = data))$r.squared
+}
+
+t_ref  <- system.time(ref <- shapley(reg_pformula, verify_cols, silent = TRUE))
+t_fast <- system.time(fst <- shapley_r2("sec_order_me", verify_cols, data))
+
+## v5 relied on the rows of shapley() being in the order of the factors passed
+## to it (it assigned predictor_labels positionally), so the same is done here.
+cmp <- data.frame(Predictor = unname(predictor_labels[verify_cols]),
+                  `shapley() package` = as.numeric(ref$value),
+                  `fast algorithm`    = unname(fst[verify_cols]),
+                  check.names = FALSE)
+cmp$Difference <- cmp[[2]] - cmp[[3]]
+
+publish_table(cmp,
+  caption = sprintf(paste("Verification: Shapley values from the original shapley() package",
+                          "versus the fast algorithm (%.0f s vs %.1f s for eight predictors)."),
+                    t_ref[["elapsed"]], t_fast[["elapsed"]]),
+  slug = "verification_shapley",
+  note = sprintf("Largest absolute difference: %.2e.", max(abs(cmp$Difference))))
+```
+
+# List of figures and tables
+
+```{r index, results='asis'}
+fig_idx <- if (length(fig_index)) do.call(rbind, fig_index) else NULL
+tab_idx <- if (length(tab_index)) do.call(rbind, tab_index) else NULL
+
+if (!is.null(fig_idx)) {
+  ft <- flextable::flextable(transform(fig_idx, Number = paste0("Figure ", Number)))
+  ft <- flextable::set_caption(ft, "Figures produced by this document")
+  ft <- flextable::fontsize(ft, size = 9, part = "all")
+  ft <- flextable::set_table_properties(ft, layout = "autofit", width = 1)
+  flextable::flextable_to_rmd(ft); cat("\n\n")
+}
+if (!is.null(tab_idx)) {
+  ft <- flextable::flextable(transform(tab_idx, Number = paste0("Table ", Number)))
+  ft <- flextable::set_caption(ft, "Tables produced by this document")
+  ft <- flextable::fontsize(ft, size = 9, part = "all")
+  ft <- flextable::set_table_properties(ft, layout = "autofit", width = 1)
+  flextable::flextable_to_rmd(ft); cat("\n\n")
+}
+
+## one combined workbook with every table on its own sheet
+if (length(stored_tables)) {
+  wb <- openxlsx::createWorkbook()
+  for (nm in names(stored_tables)) {
+    openxlsx::addWorksheet(wb, nm)
+    openxlsx::writeData(wb, nm, stored_tables[[nm]],
+                        headerStyle = openxlsx::createStyle(textDecoration = "bold",
+                                                            border = "bottom", wrapText = TRUE))
+    openxlsx::setColWidths(wb, nm, cols = seq_len(ncol(stored_tables[[nm]])), widths = "auto")
+  }
+  openxlsx::saveWorkbook(wb, file.path(tab_dir, "All_tables.xlsx"), overwrite = TRUE)
+}
+cat(sprintf("\nAll figures were written to `%s` (.png at %d dpi and .pdf), all tables to `%s` (one .xlsx per table plus `All_tables.xlsx`).\n\n",
+            fig_dir, FILE_DPI, tab_dir))
+```
+
+```{r session-info, results='asis'}
+cat("\n\n**Session info**\n\n```\n")
+cat(paste(capture.output(sessionInfo())[1:5], collapse = "\n"))
+cat("\n```\n")
+```
